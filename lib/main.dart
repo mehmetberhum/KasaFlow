@@ -2,6 +2,9 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
 // KasaFlow - Küçük işletmeler için gelir-gider takip uygulaması.
 // Tüm kayıtlar yalnızca bu cihazda saklanır.
@@ -121,6 +124,140 @@ class KasaEntry {
   );
 }
 
+// Fişte ödenecek tutarı bulmaya çalışır. Fiş düzenleri değişken olduğundan
+// doğruluğu kullanıcı onayıyla sağlarız; rastgele sayıları toplam kabul etmeyiz.
+double? receiptTotalFromText(String receiptText) {
+  final lines = receiptText
+      .split(RegExp(r'\r?\n'))
+      .map((line) => line.trim())
+      .where((line) => line.isNotEmpty)
+      .toList();
+  if (lines.isEmpty) return null;
+
+  String normalize(String line) => line
+      .toUpperCase()
+      .replaceAll('İ', 'I')
+      .replaceAll('Ş', 'S')
+      .replaceAll('Ğ', 'G')
+      .replaceAll('Ü', 'U')
+      .replaceAll('Ö', 'O')
+      .replaceAll('Ç', 'C')
+      .replaceAll(RegExp(r'\s+'), ' ');
+
+  // Aynı satırda birden çok sayı varsa para formatlı olanı tercih ederiz.
+  // Örneğin "TOPLAM 3 KALEM 450,75" satırında 3 yerine 450,75 seçilir.
+  double? sameLineAmount(String text) {
+    final values = <(String, double)>[];
+    for (final match in RegExp(r'\d[\d.,]*').allMatches(text)) {
+      final token = match.group(0)!;
+      final value = parseMoneyInput(token);
+      if (value != null) values.add((token, value));
+    }
+    if (values.isEmpty) return null;
+    for (final item in values) {
+      if (RegExp(r'[,\.]\d{2}$').hasMatch(item.$1)) return item.$2;
+    }
+    return values.last.$2;
+  }
+
+  // Başlığın bir ALT satırına yalnızca tutar (ve isteğe bağlı TL) yazılmışsa
+  // bunu kabul ederiz. "KDV 20,00" veya "FİŞ NO 12345" gibi satırları almayız.
+  double? amountOnlyLine(String text) {
+    var candidate = normalize(text).replaceAll('₺', '').trim();
+    candidate = candidate.replaceFirst(RegExp(r'^(?:TL|TUTAR)\s*:?\s*'), '');
+    final match = RegExp(r'^(\d[\d.,]*)(?:\s*TL)?$').firstMatch(candidate);
+    if (match == null) return null;
+    return parseMoneyInput(match.group(1)!);
+  }
+
+  // Öncelik: tahsil edilecek tutar, genel toplam, toplam.
+  for (final label in ['ODENECEK', 'GENEL TOPLAM', 'TOPLAM', 'TOTAL']) {
+    for (var i = lines.length - 1; i >= 0; i--) {
+      final line = normalize(lines[i]);
+      final pos = line.indexOf(label);
+      if (pos < 0) continue;
+      // KDV ve ara toplam tutarını yanlışlıkla gider olarak seçmeyelim.
+      if (line.contains('ARA TOPLAM') ||
+          line.contains('TOPLAM KDV') ||
+          line.contains('VERGI TOPLAMI') ||
+          line.contains('INDIRIM TOPLAMI')) {
+        continue;
+      }
+      final amount = sameLineAmount(lines[i].substring(pos + label.length));
+      if (amount != null) return amount;
+      if (i + 1 < lines.length) {
+        final below = amountOnlyLine(lines[i + 1]);
+        if (below != null) return below;
+      }
+    }
+  }
+  return null;
+}
+
+// SQLite: gelir-gider kayıtlarını gerçekten bir veritabanı tablosuna yazar.
+// Bu küçük öğrenci projesinde kodu basit tutmak için her değişiklikte
+// tabloyu tek transaction içinde güncel listeyle eşitliyoruz.
+class KasaDatabase {
+  KasaDatabase._();
+  static final KasaDatabase instance = KasaDatabase._();
+  Database? _database;
+
+  Future<Database> _open() async {
+    if (_database != null) return _database!;
+    final databasePath = await getDatabasesPath();
+    final database = await openDatabase(
+      '$databasePath/kasaflow.db',
+      version: 1,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE entries (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL,
+            amount REAL NOT NULL,
+            income INTEGER NOT NULL,
+            date TEXT NOT NULL
+          )
+        ''');
+      },
+    );
+    _database = database;
+    return database;
+  }
+
+  Future<List<KasaEntry>> getEntries() async {
+    final db = await _open();
+    final rows = await db.query('entries');
+    return rows.map((row) => KasaEntry(
+      id: row['id'] as String,
+      title: row['title'] as String,
+      category: row['category'] as String,
+      amount: (row['amount'] as num).toDouble(),
+      income: (row['income'] as int) == 1,
+      date: DateTime.parse(row['date'] as String),
+    )).toList();
+  }
+
+  Future<void> replaceEntries(List<KasaEntry> entries) async {
+    final db = await _open();
+    await db.transaction((transaction) async {
+      await transaction.delete('entries');
+      final batch = transaction.batch();
+      for (final item in entries) {
+        batch.insert('entries', {
+          'id': item.id,
+          'title': item.title,
+          'category': item.category,
+          'amount': item.amount,
+          'income': item.income ? 1 : 0,
+          'date': item.date.toIso8601String(),
+        });
+      }
+      await batch.commit(noResult: true);
+    });
+  }
+}
+
 class KasaFlowApp extends StatelessWidget {
   const KasaFlowApp({super.key});
 
@@ -169,11 +306,13 @@ class KasaHomePage extends StatefulWidget {
 
 class _KasaHomePageState extends State<KasaHomePage> {
   static const String _storageKey = 'kasaflow_transactions_v2';
+  static const String _migrationKey = 'kasaflow_sqlite_migrated_v1';
   static const String _budgetKey = 'kasaflow_monthly_budget_v1';
   final SharedPreferencesAsync _storage = SharedPreferencesAsync();
   Future<void> _writeQueue = Future<void>.value();
   List<KasaEntry> _entries = [];
   bool _loading = true;
+  bool _databaseReady = false;
   int _page = 0;
   String _filter = 'Tümü';
   String _search = '';
@@ -187,43 +326,78 @@ class _KasaHomePageState extends State<KasaHomePage> {
   }
 
   Future<void> _load() async {
+    var sqlEntries = <KasaEntry>[];
+    var databaseReady = false;
     try {
-      final raw = await _storage.getString(_storageKey);
-      if (raw != null) {
-        final data = jsonDecode(raw) as List<dynamic>;
-        _entries = data
-            .map((value) => KasaEntry.fromJson(value as Map<String, dynamic>))
-            .toList();
+      sqlEntries = await KasaDatabase.instance.getEntries();
+      databaseReady = true;
+    } catch (_) {
+      if (mounted) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _notice('SQLite veritabanı açılamadı. Verileri kontrol edin.');
+        });
       }
+    }
+
+    if (databaseReady) {
+      // Eski kayıtları tek sefer taşı. Aktarım başarısız olursa en azından
+      // SQLite'daki mevcut kayıtları koru; tekrar deneme hakkını kaybetme.
+      try {
+        final migrated = await _storage.getBool(_migrationKey) ?? false;
+        if (!migrated) {
+          final oldJson = await _storage.getString(_storageKey);
+          if (oldJson != null && oldJson.isNotEmpty && sqlEntries.isEmpty) {
+            final decoded = jsonDecode(oldJson) as List<dynamic>;
+            final oldEntries = decoded
+                .map((value) => KasaEntry.fromJson(value as Map<String, dynamic>))
+                .toList();
+            await KasaDatabase.instance.replaceEntries(oldEntries);
+            sqlEntries = await KasaDatabase.instance.getEntries();
+          }
+          await _storage.setBool(_migrationKey, true);
+        }
+      } catch (_) {
+        if (mounted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _notice('Eski kayıtların aktarımı tamamlanamadı; mevcut veriler korundu.');
+            }
+          });
+        }
+      }
+      _entries = sqlEntries;
+    }
+
+    // Bütçeyi SQLite aktarımından bağımsız yükle.
+    try {
       final savedBudget = await _storage.getDouble(_budgetKey);
-      _monthlyBudget = savedBudget != null && savedBudget.isFinite && savedBudget > 0
+      _monthlyBudget = savedBudget != null &&
+              savedBudget.isFinite && savedBudget > 0
           ? savedBudget
           : 0;
     } catch (_) {
       if (mounted) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            _notice('Kayıtlar okunamadı.');
-          }
+          if (mounted) _notice('Aylık bütçe ayarı yüklenemedi.');
         });
       }
     }
     if (mounted) {
-      setState(() => _loading = false);
+      setState(() {
+        _loading = false;
+        _databaseReady = databaseReady;
+      });
     }
   }
 
-  // Art arda hızlı kaydet/sil/düzenle işlemleri bellekte sırayla kalır.
-  // Kayıt anının görüntüsü alınır; daha eski kayıt sonradan yenisinin üzerine yazılmaz.
+  // Hızlı değişikliklerde sırayı korur; kaydı tek SQLite transaction'ına yazar.
   Future<void> _save() {
-    final snapshot = jsonEncode(_entries.map((entry) => entry.toJson()).toList());
+    final snapshot = List<KasaEntry>.from(_entries);
     _writeQueue = _writeQueue.then((_) async {
       try {
-        await _storage.setString(_storageKey, snapshot);
+        await KasaDatabase.instance.replaceEntries(snapshot);
       } catch (_) {
-        if (mounted) {
-          _notice('İşlem kaydedilemedi. Lütfen tekrar deneyin.');
-        }
+        if (mounted) _notice('SQLite kaydı başarısız. Tekrar deneyin.');
       }
     });
     return _writeQueue;
@@ -520,12 +694,18 @@ class _KasaHomePageState extends State<KasaHomePage> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : IndexedStack(
+          : !_databaseReady
+              ? const Center(child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text('Veritabanı açılamadı. Uygulamayı yeniden başlatıp tekrar deneyin.',
+                      textAlign: TextAlign.center),
+                ))
+              : IndexedStack(
               index: _page,
               children: [_dashboard(), _transactions(), _analytics()],
             ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: _loading ? null : () => _editEntry(),
+        onPressed: _loading || !_databaseReady ? null : () => _editEntry(),
         backgroundColor: kTeal,
         foregroundColor: Colors.white,
         icon: const Icon(Icons.add_rounded),
@@ -1101,6 +1281,7 @@ class _KasaEntryFormState extends State<KasaEntryForm> {
   late String _category;
   late DateTime _date;
   String? _error;
+  bool _scanningReceipt = false;
 
   @override
   void initState() {
@@ -1133,6 +1314,79 @@ class _KasaEntryFormState extends State<KasaEntryForm> {
       return;
     }
     setState(() => _date = selected);
+  }
+
+  // Yalnızca gider formunda gösterilir; kamera veya galeri seçilebilir.
+  Future<void> _scanReceipt() async {
+    if (_scanningReceipt) return;
+    final source = await showModalBottomSheet<ImageSource>(
+      context: context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('Kamerayla fiş çek'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.camera),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('Galeriden fiş seç'),
+              onTap: () => Navigator.pop(sheetContext, ImageSource.gallery),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || source == null) return;
+
+    setState(() {
+      _scanningReceipt = true;
+      _error = null;
+    });
+    try {
+      final picked = await ImagePicker().pickImage(
+        source: source,
+        imageQuality: 85,
+        maxWidth: 1800,
+      );
+      if (!mounted || picked == null) return;
+      final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+      RecognizedText result;
+      try {
+        result = await recognizer.processImage(InputImage.fromFilePath(picked.path));
+      } finally {
+        await recognizer.close();
+      }
+      if (!mounted) return;
+
+      final total = receiptTotalFromText(result.text);
+      if (total == null) {
+        setState(() => _error =
+            'Fişte TOPLAM tutarı bulunamadı. Gideri elle girebilirsiniz.');
+        return;
+      }
+
+      setState(() {
+        // Kullanıcının seçtiği gider kategorisini değiştirme.
+        _amountController.text = total.toStringAsFixed(2).replaceAll('.', ',');
+        if (_titleController.text.trim().isEmpty) {
+          _titleController.text = 'Fişten gider';
+        }
+        _error = null;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Fiş tutarı dolduruldu. Kaydetmeden önce kontrol edin.'),
+      ));
+    } catch (_) {
+      if (mounted) {
+        setState(() => _error =
+            'Fiş okunamadı. Galeriden deneyin veya tutarı elle girin.');
+      }
+    } finally {
+      if (mounted) setState(() => _scanningReceipt = false);
+    }
   }
 
   void _submit() {
@@ -1178,7 +1432,7 @@ class _KasaEntryFormState extends State<KasaEntryForm> {
                   icon: Icon(Icons.north_east)),
               ],
               selected: {_income},
-              onSelectionChanged: (values) => setState(() {
+              onSelectionChanged: _scanningReceipt ? null : (values) => setState(() {
                 _income = values.first;
                 _category = _income ? kIncomeCategories.first : kExpenseCategories.first;
                 _error = null;
@@ -1203,6 +1457,20 @@ class _KasaEntryFormState extends State<KasaEntryForm> {
                 prefixIcon: Icon(Icons.payments_outlined),
               ),
             ),
+            if (!_income) ...[
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _scanningReceipt ? null : _scanReceipt,
+                icon: _scanningReceipt
+                    ? const SizedBox(width: 18, height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.document_scanner_outlined),
+                label: Text(_scanningReceipt ? 'Fiş okunuyor...' : 'Fiş Tara'),
+              ),
+              const SizedBox(height: 4),
+              const Text('Fişin toplam tutarı otomatik doldurulur. Kontrol edin.',
+                style: TextStyle(fontSize: 11, color: Color(0xFF71818A))),
+            ],
             const SizedBox(height: 14),
             DropdownButtonFormField<String>(
               key: ValueKey('category_$_income'),
@@ -1229,7 +1497,7 @@ class _KasaEntryFormState extends State<KasaEntryForm> {
             ],
             const SizedBox(height: 24),
             FilledButton.icon(
-              onPressed: _submit,
+              onPressed: _scanningReceipt ? null : _submit,
               style: FilledButton.styleFrom(
                 backgroundColor: kTeal,
                 padding: const EdgeInsets.symmetric(vertical: 16),

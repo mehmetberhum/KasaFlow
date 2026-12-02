@@ -29,6 +29,19 @@ void main() {
     });
   });
 
+  test('Fiş TOPLAM tutarı doğru okunur', () {
+    expect(receiptTotalFromText('MARKET\nARA TOPLAM 200,00\nKDV 20,00\nGENEL TOPLAM 220,00 TL'), 220);
+    expect(receiptTotalFromText('TARİH: 01.12.2026\nTOPLAM\n1.250,75 TL'), 1250.75);
+    expect(receiptTotalFromText('MARKET\nKDV 12,50\nÜRÜNLER'), isNull);
+    // KDV ve fiş numarasını yanlışlıkla toplam olarak kabul etmemeli.
+    expect(receiptTotalFromText('TOPLAM\nKDV 20,00 TL\nFİŞ NO 9923'), isNull);
+    expect(receiptTotalFromText('GENEL TOPLAM\nFİŞ NO 123456'), isNull);
+    expect(receiptTotalFromText('TOPLAM 3 KALEM 450,75 TL'), 450.75);
+    expect(receiptTotalFromText('ÖDENECEK 220,00 TL\nGENEL TOPLAM 200,00 TL'), 220);
+    expect(receiptTotalFromText('TOPLAM\nTL 1.250,50'), 1250.5);
+    expect(receiptTotalFromText('GENEL TOPLAM (KDV DAHİL) 250,00 TL'), 250);
+  });
+
   test('İşlem kaydı JSON ile geri yüklenebilir', () {
     final entry = KasaEntry(
       id: 's1',
@@ -57,5 +70,13 @@ void main() {
     await tester.tap(find.text('Gider'));
     await tester.pumpAndSettle();
     expect(find.text('Kira'), findsOneWidget);
+  });
+
+  testWidgets('Fiş tara yalnızca gider ekranında görünür', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: KasaEntryForm()));
+    expect(find.text('Fiş Tara'), findsNothing);
+    await tester.tap(find.text('Gider'));
+    await tester.pumpAndSettle();
+    expect(find.text('Fiş Tara'), findsOneWidget);
   });
 }
