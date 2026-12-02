@@ -1,17 +1,41 @@
-# kasaflow
+# KasaFlow
+### Küçük İşletmeler İçin Gelir-Gider Takip Uygulaması
 
-A new Flutter project.
+**Ders:** Mobil Uygulama Programlama
 
-## Getting Started
+**Hazırlayan:** Mehmet Berhum
 
-This project is a starting point for a Flutter application.
+**Öğrenci Numarası:** 2203022026
 
-A few resources to get you started if this is your first Flutter project:
+**Proje Türü:** Bireysel
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+## Proje Hakkında
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+KasaFlow, küçük işletmelerin gelirlerini, giderlerini ve bütçelerini kolayca takip edebilmesi amacıyla Flutter ve Dart kullanılarak geliştirilmiş bir Android uygulamasıdır.
+
+## Uygulama Özellikleri
+
+- Gelir ve gider ekleme, düzenleme ve silme
+- Güncel kasa bakiyesi hesaplama
+- İşlem arama, kategori ve tarih filtreleme
+- Aylık bütçe hedefi belirleme
+- Altı aylık gelir-gider analizi
+- Harcama kategorilerinin incelenmesi
+- İnternet bağlantısı gerektirmeyen yerel veri saklama
+
+## Kullanılan Teknolojiler
+
+- Flutter ve Dart
+- Material 3
+- SharedPreferences
+- JSON
+- Android Studio ve Visual Studio Code
+
+## Kurulum
+
+Flutter SDK kurulu bir geliştirme ortamında:
+
+1. `flutter pub get`
+2. `flutter run`
+
+komutları kullanılarak uygulama çalıştırılabilir.
